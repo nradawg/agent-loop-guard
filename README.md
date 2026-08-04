@@ -1,0 +1,136 @@
+# agent-loop-guard
+
+Decide whether an agent is going in circles, without halting the two loops that are supposed to repeat.
+
+```ts
+import { LoopGuard, isNonProductive } from 'agent-loop-guard';
+
+const guard = new LoopGuard();
+
+for (const step of run) {
+  const result = await execute(step);
+  const verdict = guard.observe({ tool: step.tool, args: step.args, observation: result });
+
+  if (isNonProductive(verdict)) {
+    throw new Error(verdict.detail);   // 'cycle' or 'stalled'
+  }
+}
+```
+
+Every verdict is one of `progress`, `stale`, `waiting`, `cycle`, `stalled`, and carries a `detail` string written to be shown to whoever has to act on it.
+
+## The one-line detector is blind to what stuck agents actually do
+
+```ts
+if (identity === previousIdentity) halt();
+```
+
+This is the period-1 case: a step that immediately repeats itself. Agents rarely freeze that way. They ping-pong:
+
+```
+apply_patch(a.ts)  ->  { applied: true }
+run_tests()        ->  { failed: 1, message: 'expected 2, received 3' }
+apply_patch(a.ts)  ->  { applied: true }
+run_tests()        ->  { failed: 1, message: 'expected 2, received 3' }
+...
+```
+
+No step ever equals the one before it, so equality-with-previous never fires, no matter how long the run goes. That is period 2. Three-step versions (read, search, re-plan, read, search, re-plan) are just as common.
+
+## Deduping on (tool, args) fires on a paginator
+
+The obvious fix is to keep a set of every `(tool, args)` pair seen. That catches the oscillation above, and it also kills this:
+
+```
+read_next({})  ->  { items: ['a','b'], nextCursor: 'c1' }
+read_next({})  ->  { items: ['c','d'], nextCursor: 'c2' }
+read_next({})  ->  { items: ['e','f'], nextCursor: 'c3' }
+```
+
+The paginator is stateful. The call is byte-identical every time, the server advances the cursor, and all of the progress is in the observation. `(tool, args)` dedup halts on the second call.
+
+So the unit is the **(action, observation) pair**, and a cycle is a repetition of that pair admitting no new information.
+
+## Which moves the whole problem into the observation digest
+
+Raw bytes do not work either. A poller returns:
+
+```
+check_job({job:'j1'})  ->  { status: 'pending', elapsedMs: 1000 }
+check_job({job:'j1'})  ->  { status: 'pending', elapsedMs: 2000 }
+check_job({job:'j1'})  ->  { status: 'pending', elapsedMs: 3000 }
+```
+
+The pair never repeats, because `elapsedMs` never repeats. Nothing ever fires and the agent polls a dead job until the budget runs out. The observation has to be normalized before it can be compared, or the detector is decorative.
+
+And normalization is exactly where the paginator dies a second time, because the obvious way to normalize is to drop fields that look volatile. An opaque cursor looks extremely volatile. Strip `nextCursor` alongside `requestId` and the healthy paginator above collapses into three identical steps.
+
+## So a masked field is moved, not deleted
+
+Normalization here splits a value into two channels.
+
+**Identity** is the canonical string. Two steps are the same step when their identity matches. A masked field contributes a constant, so the poller above produces a repeating identity and becomes visible.
+
+**Liveness** is everything masking removed, kept with its path. It cannot make two steps look different, but it can show that something is moving.
+
+The worst a wrong mask entry can do is downgrade a `cycle` to a `waiting`, which is bounded by a budget and reported as a different thing, instead of silently deleting the evidence.
+
+Liveness distinguishes advancing from changing:
+
+- `elapsedMs: 1000 -> 2000` is an **advance**. Numbers and parseable ISO-8601 timestamps are ordered, and a strict increase means the tool is alive. Verdict: `waiting`.
+- `requestId: <uuid> -> <different uuid>` is a **change**. Strings are not ordered, and a fresh request id is not news. Verdict: `stale`, and after enough repetitions, `cycle`.
+
+That second rule is what makes polling falsifiable. If any difference counted as liveness, a tool doing nothing but re-stamping its own response would wait forever.
+
+## Novelty is what saves pagination
+
+Separately from identity, every retained leaf value is fingerprinted by its path, and a step is `stale` only when its observation contained nothing the window had not already seen.
+
+Page two contains items no earlier page contained, so the paginator is `progress` even though the call was identical to the one before it. A paginator that gets stuck returning page one forever contains nothing new, so it is `stale`, and the fresh `requestId` on each response does not rescue it.
+
+Novelty is measured on the observation only. Changing an argument is the agent trying something, not the agent learning something, and counting it as progress would make any loop that varies one field permanently undetectable.
+
+## Two rules turn repetition into a claim
+
+`findCycle` searches the tail of the identity sequence for the smallest repeating block.
+
+**The least period.** `A B A B A B` is explained by period 2 and also by period 6, and reporting 6 would send someone looking for a six-step loop that does not exist. Periods are tried in ascending order, so the reported one is the least, which by Fine and Wilf's theorem is the period any longer explanation is built out of.
+
+**Every traversal after the first was stale.** Repetition alone is not a cycle. The first pass through a block is where the agent learns the block exists; the passes after it are the ones that have to have been empty. Requiring staleness across the whole tail would be wrong in the other direction, since the first traversal is normally full of novel observations, and the cycle could only ever be reported one traversal later than the evidence supports.
+
+## Refusals
+
+The module fails rather than guessing when guessing would be a coin flip.
+
+- **A step with no `observation`.** A cycle is defined on pairs, so an action alone is evidence of nothing: repeating a call is ordinary when the answers differ and is a loop when they do not. Pass `observation: null` explicitly if the tool genuinely returns nothing.
+- **A masked field that changed type** between two occurrences of an otherwise identical step (`elapsed: 5` then `elapsed: '5s'`). Reading it as an advance hides a real cycle; reading it as a stall halts a healthy wait.
+- **An `Error`, `Map`, `Set`, typed array or promise in an observation.** Their enumerable keys do not describe them. Ten distinct errors would digest identically and be reported as a cycle the agent is not in, which is worse than an exception.
+- **A structure that refers back to itself**, which has no finite digest.
+- **A window too small to hold the cycle it is configured to look for**, which would report progress on a run that is plainly looping.
+
+## Known limitations
+
+**An action whose arguments change every step never repeats an identity.** A scan that increments an offset forever and gets an empty page each time is non-productive, and this module will report each step as `stale` and never as `cycle`. Detecting that needs a notion of what the arguments were supposed to accomplish, which this module does not have.
+
+**Novelty is relative to the window.** A value that falls out of the last `window` steps reads as new information when it comes back. Raising `window` costs memory linear in the steps retained.
+
+**The default mask is a list of key names, and lists of names are wrong sometimes.** `updatedAt` is masked because it is usually a clock, and occasionally it is the answer. When a masked field is the thing that carries your progress, name it in `identityKeys`. The `age` field of a shrinking queue is the case to watch for: it is masked by default, it decreases rather than increases, and a decrease is not an advance.
+
+**A poller with no ordered field will be called a cycle.** If your wait tool returns only `{status:'pending'}` plus a fresh id, there is no evidence in the observation that anything is happening. Expose an attempt counter or an elapsed time.
+
+**String observations are only lightly normalized.** The default patterns cover ISO-8601 timestamps and RFC-4122 uuids, both of which are self-identifying. Anything looser (bare hex runs, long base64-ish tokens) would eat cursors and content hashes, so incrementing counters and epoch seconds inside prose still make every line look distinct. Add your own `maskPatterns` for those.
+
+**Verdicts are advisory.** The guard records and classifies; it never halts anything. `isNonProductive` tells you which two verdicts mean the run will not finish on its own.
+
+## Test
+
+```bash
+npm install
+npm test   # 106 tests: oscillation, pagination, polling, masking, refusals
+```
+
+The tests assert the naive detectors fail where this one does not: `naiveEqualsPrevious` never fires on the period-2 trajectory, `naiveActionDedup` fires on the first repeat of a healthy paginator, and `naiveRawPairDedup` never fires on a broken paginator that re-stamps its response.
+
+## License
+
+MIT
