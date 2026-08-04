@@ -1,0 +1,22 @@
+{
+  "name": "agent-loop-guard",
+  "version": "0.1.0",
+  "description": "Detect non-productive agent cycles: periodic repetition of normalized (action, observation) pairs, with pagination and polling left alone.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md", "LICENSE"],
+  "scripts": { "build": "tsc", "prepack": "npm run build", "test": "vitest run" },
+  "keywords": ["agents", "llm", "loop-detection", "cycle-detection", "tool-use", "observability"],
+  "author": "Nick Raddon",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/nradawg/agent-loop-guard.git" },
+  "engines": { "node": ">=18" },
+  "devDependencies": { "@types/node": "^26.1.2", "typescript": "^5.5.0", "vitest": "^2.0.0" }
+}
