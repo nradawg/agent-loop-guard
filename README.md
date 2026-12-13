@@ -180,6 +180,8 @@ The module fails rather than guessing when guessing would be a coin flip.
 
 **The default mask is a list of key names, and lists of names are wrong sometimes.** `updatedAt` is masked because it is usually a clock, and occasionally it is the answer. When a masked field is the thing that carries your progress, name it in `identityKeys`. The `age` field of a shrinking queue is the case to watch for: it is masked by default, it decreases rather than increases, and a decrease is not an advance.
 
+**A wall clock in a result reads as liveness unless you say it is a clock.** A test runner that stamps every result with `timestamp` makes the patch/test oscillation above look like a wait: the identity repeats, the timestamp advances, and each pass is `waiting` instead of `stale`. With the defaults that run is never a `cycle`; it is a `stalled` once `maxWaitRepeats` runs out, at step 43 instead of step 5. Name such fields in `clockKeys` (`--clock-key` on the command line) and they leave identity without entering liveness, so the cycle is reported on the third traversal. This is opt-in because the two cases are the same shape: `sleep` then `check_job` with an advancing `updatedAt` is a healthy period-2 wait, and nothing in the observation says which one you have. `clockKeys` covers keys only; a timestamp inside a string still goes through `maskPatterns` and still counts.
+
 **A poller with no ordered field will be called a cycle.** If your wait tool returns only `{status:'pending'}` plus a fresh id, there is no evidence in the observation that anything is happening. Expose an attempt counter or an elapsed time.
 
 **String observations are only lightly normalized.** The default patterns cover ISO-8601 timestamps and RFC-4122 uuids, both of which are self-identifying. Anything looser (bare hex runs, long base64-ish tokens) would eat cursors and content hashes, so incrementing counters and epoch seconds inside prose still make every line look distinct. Add your own `maskPatterns` for those.
@@ -190,7 +192,7 @@ The module fails rather than guessing when guessing would be a coin flip.
 
 ```bash
 npm install
-npm test   # 137 tests: oscillation, pagination, polling, masking, refusals, transcripts, CLI
+npm test   # 143 tests: oscillation, pagination, polling, masking, refusals, transcripts, CLI
 ```
 
 The tests assert the naive detectors fail where this one does not: `naiveEqualsPrevious` never fires on the period-2 trajectory, `naiveActionDedup` fires on the first repeat of a healthy paginator, and `naiveRawPairDedup` never fires on a broken paginator that re-stamps its response.

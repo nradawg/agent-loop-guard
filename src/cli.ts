@@ -43,6 +43,7 @@ Options:
   --max-wait-repeats <n>  waits before a poll is stalled (default 20)
   --mask-key <name>       extra key to treat as liveness; repeatable
   --identity-key <name>   key to keep in identity despite the mask; repeatable
+  --clock-key <name>      wall-clock key: masked, and not counted as liveness; repeatable
   --skip-orphans          drop tool results whose call is not in the transcript
   --verdicts              include the verdict for every step in the report
   -h, --help              show this message
@@ -65,6 +66,7 @@ export function runCli(args: readonly string[], read: (path: string) => string):
   const numbers: { window?: number; maxPeriod?: number; minRepeats?: number; maxWaitRepeats?: number } = {};
   const maskKeys: string[] = [];
   const identityKeys: string[] = [];
+  const clockKeys: string[] = [];
   let skipOrphans = false;
   let everyVerdict = false;
   let file: string | undefined;
@@ -76,12 +78,12 @@ export function runCli(args: readonly string[], read: (path: string) => string):
       skipOrphans = true;
     } else if (arg === '--verdicts') {
       everyVerdict = true;
-    } else if (arg in NUMERIC || arg === '--mask-key' || arg === '--identity-key') {
+    } else if (arg in NUMERIC || arg === '--mask-key' || arg === '--identity-key' || arg === '--clock-key') {
       const value = args[++i];
       if (value === undefined) return usageError(`${arg} needs a value.`);
       const numeric = NUMERIC[arg];
       if (numeric !== undefined) numbers[numeric] = Number(value);
-      else (arg === '--mask-key' ? maskKeys : identityKeys).push(value);
+      else (arg === '--mask-key' ? maskKeys : arg === '--clock-key' ? clockKeys : identityKeys).push(value);
     } else if (arg !== '-' && arg.startsWith('-')) {
       return usageError(`Unknown option ${arg}.`);
     } else if (file !== undefined) {
@@ -106,7 +108,7 @@ export function runCli(args: readonly string[], read: (path: string) => string):
     return failure('INVALID_JSON', `The input is neither JSON nor JSONL: ${messageOf(error)}`);
   }
 
-  const config: GuardConfig = { ...numbers, maskKeys, identityKeys };
+  const config: GuardConfig = { ...numbers, maskKeys, identityKeys, clockKeys };
   try {
     const steps = stepsFromTranscript(parsed, { orphans: skipOrphans ? 'skip' : 'throw' });
     const report = analyzeTrajectory(steps, config);

@@ -166,6 +166,18 @@ export interface GuardConfig {
    * default is the thing that actually carries your progress.
    */
   readonly identityKeys?: readonly string[];
+  /**
+   * Key names that are wall clocks: `timestamp`, `date`, `finishedAt`. They
+   * are removed from identity, as a masked key is, and are also kept out of
+   * the liveness channel, so their advancing is not read as the tool being
+   * alive. A masked timestamp that advances turns every repeat into `waiting`,
+   * which is right for a poll and wrong for a patch/test oscillation whose
+   * test runner stamps each result: that loop is otherwise never a `cycle`,
+   * only a `stalled` after `maxWaitRepeats`. Opt-in, because for a poller
+   * with no other ordered field the clock is the only sign of life. Matched
+   * like `maskKeys`; naming a key in both this and `identityKeys` is refused.
+   */
+  readonly clockKeys?: readonly string[];
   /** Set false to start from an empty mask instead of the defaults. Default true. */
   readonly useDefaultMask?: boolean;
 }
