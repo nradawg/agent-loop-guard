@@ -39,6 +39,8 @@ export interface Policy {
   readonly maskPaths: readonly (readonly string[])[];
   readonly maskPatterns: readonly RegExp[];
   readonly identityKeys: ReadonlySet<string>;
+  /** Masked from identity and kept out of liveness. Optional so a hand-built policy stays valid. */
+  readonly clockKeys?: ReadonlySet<string>;
 }
 
 /** `requestId`, `request_id` and `REQUEST-ID` are the same field. */
@@ -91,6 +93,16 @@ export function compilePolicy(config: GuardConfig): Policy {
     }
   }
 
+  const clockKeys = new Set((config.clockKeys ?? []).map(assertKey('clockKeys')).map(normalizeKey));
+  for (const key of clockKeys) {
+    if (identityKeys.has(key)) {
+      throw new LoopGuardError(
+        'BAD_CONFIG',
+        `The key "${key}" appears in both clockKeys and identityKeys, which asks for it to be removed from a step's identity and kept in it at the same time. Whichever way this module resolved the conflict, half of your configuration would be silently ignored. Remove the key from one of the two lists.`,
+      );
+    }
+  }
+
   const base = config.useDefaultMask === false ? [] : DEFAULT_MASK_KEYS;
   const maskKeys = new Set([...base, ...explicit]);
 
@@ -129,7 +141,7 @@ export function compilePolicy(config: GuardConfig): Policy {
     return new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : pattern.flags + 'g');
   });
 
-  return { maskKeys, maskPaths, maskPatterns, identityKeys };
+  return { maskKeys, maskPaths, maskPatterns, identityKeys, clockKeys };
 }
 
 function assertKey(field: string): (key: unknown) => string {
@@ -176,6 +188,11 @@ function pathMatches(pattern: readonly string[], segments: readonly string[]): b
 
 function descend(value: unknown, segments: readonly string[], key: string | null, walk: Walk): string {
   const path = segments.join('.');
+
+  // A wall clock advances whether or not anything is happening, so it leaves
+  // identity like any masked field and, unlike one, is not recorded as
+  // liveness: it must not be able to turn a cycle into a wait.
+  if (key !== null && walk.policy.clockKeys?.has(normalizeKey(key)) === true) return MASKED;
 
   if (key !== null && isMasked(key, segments, walk.policy)) {
     walk.liveness.push({ path, value });

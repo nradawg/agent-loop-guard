@@ -11,6 +11,7 @@
       "default": "./dist/index.js"
     }
   },
+  "bin": { "agent-loop-guard": "./dist/bin.js" },
   "files": ["dist", "README.md", "LICENSE"],
   "scripts": { "build": "tsc", "prepack": "npm run build", "test": "vitest run" },
   "keywords": ["agents", "llm", "loop-detection", "cycle-detection", "tool-use", "observability"],
