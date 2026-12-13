@@ -98,6 +98,69 @@ Novelty is measured on the observation only. Changing an argument is the agent t
 
 **Every traversal after the first was stale.** Repetition alone is not a cycle. The first pass through a block is where the agent learns the block exists; the passes after it are the ones that have to have been empty. Requiring staleness across the whole tail would be wrong in the other direction, since the first traversal is normally full of novel observations, and the cycle could only ever be reported one traversal later than the evidence supports.
 
+## Transcripts you already have
+
+Nobody logs `{ tool, args, observation }`. What is in the trace store is the provider's message array, with the call in one message and its result in another. `stepsFromMessages` joins them by id:
+
+```ts
+import { analyzeTrajectory, stepsFromMessages } from 'agent-loop-guard';
+
+const report = analyzeTrajectory(stepsFromMessages(messages));
+if (report.firstNonProductive !== null) {
+  console.error(report.verdicts[report.firstNonProductive]?.detail);
+}
+```
+
+It reads four shapes, and they can be mixed in one array:
+
+| Source | Call | Result |
+| --- | --- | --- |
+| Anthropic Messages | `tool_use` block | `tool_result` block, by `tool_use_id` |
+| OpenAI Chat Completions | `tool_calls[]` | `role: 'tool'` message, by `tool_call_id` |
+| OpenAI Responses | `function_call` item | `function_call_output` item, by `call_id` |
+| Vercel AI SDK | `tool-call` part | `tool-result` part, by `toolCallId` |
+
+Two things it does are the ones a hand-written converter gets wrong, and both blind the guard without breaking it.
+
+**A result that is a JSON string is parsed.** Masking works on keys. `'{"status":"pending","elapsedMs":2000}'` passed through as a string has no keys, so `elapsedMs` makes every poll look like news and a dead job is never reported. Arguments get the same treatment, which is what OpenAI's `arguments` string needs anyway. Text that is not a JSON object or array is left as text.
+
+**A step sits where its result arrived.** With parallel tool calls the model emits three calls and the results land in whatever order they finish. The pair is complete when the observation exists, so that is its place in the sequence.
+
+A call with no result yet is dropped, since it is still in flight. A failed Anthropic or Vercel result becomes `{ error: ... }`, so a tool that fails with the text it once succeeded with is not the same step.
+
+## In CI
+
+The package installs a command that replays a recorded run and exits non-zero when it looped:
+
+```bash
+npx agent-loop-guard transcript.json
+cat run.jsonl | npx agent-loop-guard --min-repeats 2
+```
+
+Input is JSON or JSONL: an array of steps, or a message array in any shape above, bare or under a `steps`, `messages`, `input` or `output` key, so a saved request body works as it is. The report goes to stdout:
+
+```json
+{
+  "steps": 6,
+  "nonProductive": true,
+  "firstNonProductive": 5,
+  "verdict": { "status": "cycle", "period": 2, "repeats": 3, "...": "..." },
+  "counts": { "progress": 2, "stale": 3, "waiting": 0, "cycle": 1, "stalled": 0 }
+}
+```
+
+`verdict` is the first non-productive one, or the final one when the run was clean. `--verdicts` adds every step's verdict; `--help` lists the threshold and mask options.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | No step was `cycle` or `stalled`. |
+| 1 | At least one was. |
+| 2 | The input could not be judged: unreadable, not a transcript, or one of the refusals below. The reason is JSON on stderr. |
+
+A refusal is 2 and not 1 on purpose. "The agent looped" and "the guard could not tell" are different failures, and a pipeline that conflates them blames the agent for a malformed fixture.
+
+`runCli(args, read)` is the same thing as a function, for an eval harness that would rather not spawn a process. [`examples/agent-loop.mjs`](examples/agent-loop.mjs) shows the guard inside a live tool loop and then replays the transcript it produced.
+
 ## Refusals
 
 The module fails rather than guessing when guessing would be a coin flip.
@@ -106,6 +169,7 @@ The module fails rather than guessing when guessing would be a coin flip.
 - **A masked field that changed type** between two occurrences of an otherwise identical step (`elapsed: 5` then `elapsed: '5s'`). Reading it as an advance hides a real cycle; reading it as a stall halts a healthy wait.
 - **An `Error`, `Map`, `Set`, typed array or promise in an observation.** Their enumerable keys do not describe them. Ten distinct errors would digest identically and be reported as a cycle the agent is not in, which is worse than an exception.
 - **A structure that refers back to itself**, which has no finite digest.
+- **A tool result whose call is not in the transcript**, when converting messages. Without the call there is no tool name to attach the observation to, and inventing one would merge unrelated steps into a single identity. A log truncated at the front looks like this; pass `{ orphans: 'skip' }` or `--skip-orphans` to drop such results.
 - **A window too small to hold the cycle it is configured to look for**, which would report progress on a run that is plainly looping.
 
 ## Known limitations
@@ -126,7 +190,7 @@ The module fails rather than guessing when guessing would be a coin flip.
 
 ```bash
 npm install
-npm test   # 106 tests: oscillation, pagination, polling, masking, refusals
+npm test   # 137 tests: oscillation, pagination, polling, masking, refusals, transcripts, CLI
 ```
 
 The tests assert the naive detectors fail where this one does not: `naiveEqualsPrevious` never fires on the period-2 trajectory, `naiveActionDedup` fires on the first repeat of a healthy paginator, and `naiveRawPairDedup` never fires on a broken paginator that re-stamps its response.
